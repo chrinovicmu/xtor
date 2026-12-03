@@ -1,8 +1,14 @@
-#include "IR.hpp"
+#include "ir/IRProgram.hpp"
+
+#include <algorithm>
+#include <limits>
+
+#include <iostream>
+#include <sstream>
 
 namespace XTOR_IR{
 
-IRInst IRInst::makeCast(Opcode, castOp, VReg dst, IRType dstTy, IRValue src){
+IRInst IRInst::makeCast(Opcode castOp, VReg dst, IRType dstTy, IRValue src){
     IRInst inst;
     inst.m_opcode     = castOp;     //  TRUNC, ZEXT, SEXT, BITCAST...
     inst.m_dst        = dst;
@@ -27,6 +33,17 @@ IRInst IRInst::makeBinop(Opcode op, VReg dst, IRType ty, IRValue lhs, IRValue rh
     inst.m_resultType = ty;
     inst.m_operands.push_back(std::move(lhs));  // operands[0]
     inst.m_operands.push_back(std::move(rhs));  // operands[1]
+    return inst;
+}
+
+// Unary arithmetic: dst = op src.  Only NEG / NOT / FNEG use this shape —
+// a single operand plus a result, no second input.
+IRInst IRInst::makeUnop(Opcode op, VReg dst, IRType ty, IRValue src) {
+    IRInst inst;
+    inst.m_opcode     = op;
+    inst.m_dst        = dst;
+    inst.m_resultType = ty;
+    inst.m_operands.push_back(std::move(src));  // operands[0] = the only input
     return inst;
 }
 
@@ -209,77 +226,103 @@ void IRProgram::registerSymbol(uint64_t addr, std::string name){
 
 //look up symbol registered at a given address 
 std::string IRProgram::symbolAt(uint64_t addr) const{
-    auto it = m_addrToSymbol.find(addr); 
+    auto it = m_addrToSymbol.find(addr);
     if(it == m_addrToSymbol.end())
-        return ""; 
-    return it-second; 
+        return "";
+    return it->second;
 }
 
-//appen one lifeted global to the program 
+//appen one lifeted global to the program
 void IRProgram::addGlobal(IRGlobal global){
-    m_globals.push_back(std::move(gloabl)); 
+    m_globals.push_back(std::move(global));
 }
 
-//append one fully-lifted function to the program
-void IRProgram::addFunction(IRFunction fn){
-    m_functions.push_back(std::mov(fn)); 
+// Insert a TB by guest entry address. Overlapping byte ranges are legal, but
+// duplicate starts would make address lookup ambiguous within this program.
+void IRProgram::addTranslationBlock(TranslationBlock tb) {
+    if (findTranslationBlock(tb.guestStart))
+        throw std::invalid_argument("duplicate translation-block entry address");
+    tb.reserveVregs();
+    m_translationBlocks.push_back(std::move(tb));
 }
 
-// findFunction (non-const) — looks up a function by name, returning
-// a mutable pointer so callers can modify it in place 
-IRFunction* IRProgram::findFunction(const std::string& name) {
-
-    for (auto& fn : m_functions) {
-        if (fn.name() == name)
-            return &fn;
-    }
+// Program lookup is address-based and does not rely on optional ELF symbols.
+TranslationBlock* IRProgram::findTranslationBlock(uint64_t guestStart) {
+    for (auto& tb : m_translationBlocks)
+        if (tb.guestStart == guestStart)
+            return &tb;
     return nullptr;
 }
 
-// findFunction (const) — read-only counterpart, identical logic,
-// duplicated because C++ requires separate const/non-const overloads
-// (a const method can't return a non-const pointer into itself).
-const IRFunction* IRProgram::findFunction(const std::string& name) const {
-    for (const auto& fn : m_functions) {
-        if (fn.name() == name)
-            return &fn;
-    }
+const TranslationBlock* IRProgram::findTranslationBlock(uint64_t guestStart) const {
+    for (const auto& tb : m_translationBlocks)
+        if (tb.guestStart == guestStart)
+            return &tb;
     return nullptr;
 }
 
-// findBlock (non-const) — looks up a basic block within THIS function
-// by its label name (e.g. "bb_0x401010").
-IRBasicBlock* IRFunction::findBlock(const std::string& name) {
-    for (auto& block : m_blocks) {
-        if (block.name() == name)
-            return &block;
-    }
-    return nullptr;
+// Naming is diagnostic only: guestStart, not a function symbol, identifies a TB.
+std::string TranslationBlock::name() const {
+    std::ostringstream text;
+    text << "tb_0x" << std::hex << guestStart;
+    return text.str();
 }
 
-// findBlock (const) — same as above, read-only overload.
-const IRBasicBlock* IRFunction::findBlock(const std::string& name) const {
+// A hand-built basic block may already contain register IDs. Reserve them when
+// adopting it so a subsequent allocVreg() cannot reuse a live definition/use.
+void TranslationBlock::addBlock(IRBasicBlock block) {
+    m_blocks.push_back(std::move(block));
+    reserveVregs();
+}
+
+// Scan both definitions and uses: an externally supplied guest-state/live-in
+// value may have no definition in this TB but still occupies a register ID.
+void TranslationBlock::reserveVregs() {
     for (const auto& block : m_blocks) {
-        if (block.name() == name)
-            return &block;
+        for (const auto& instruction : block.instructions()) {
+            if (instruction.hasResult())
+                m_nextVregId = std::max(m_nextVregId, uint64_t{instruction.dst().id()} + 1);
+            for (const auto& operand : instruction.operands())
+                if (operand.isVReg())
+                    m_nextVregId = std::max(m_nextVregId, uint64_t{operand.asVReg().id()} + 1);
+        }
     }
+}
+
+// The cursor is monotonically increasing, including IDs reserved for pending
+// expansions that have not yet been inserted. Never wrap into architectural IDs.
+uint32_t TranslationBlock::allocVreg() {
+    if (m_nextVregId > std::numeric_limits<uint32_t>::max())
+        throw std::overflow_error("translation-block virtual register IDs exhausted");
+    return static_cast<uint32_t>(m_nextVregId++);
+}
+
+// Basic-block labels are local to one TB, including its explicit exit stubs.
+IRBasicBlock* TranslationBlock::findBlock(const std::string& label) {
+    for (auto& block : m_blocks)
+        if (block.name() == label)
+            return &block;
     return nullptr;
 }
 
+const IRBasicBlock* TranslationBlock::findBlock(const std::string& label) const {
+    for (const auto& block : m_blocks)
+        if (block.name() == label)
+            return &block;
+    return nullptr;
+}
 
-// entryBlock (non-const) — returns the function's first basic block.
-IRBasicBlock& IRFunction::entryBlock() {
+// The first IR basic block is the single entry into a compiled TB. Empty TBs
+// are valid decode-failure records, but cannot be compiled or queried as bodies.
+IRBasicBlock& TranslationBlock::entryBlock() {
     if (m_blocks.empty())
-        throw std::logic_error(
-            "IRFunction::entryBlock: function '" + m_name + "' has no blocks");
+        throw std::logic_error("TranslationBlock::entryBlock: " + name() + " has no basic blocks");
     return m_blocks.front();
 }
 
-// entryBlock (const) — read-only counterpart.
-const IRBasicBlock& IRFunction::entryBlock() const {
+const IRBasicBlock& TranslationBlock::entryBlock() const {
     if (m_blocks.empty())
-        throw std::logic_error(
-            "IRFunction::entryBlock: function '" + m_name + "' has no blocks");
+        throw std::logic_error("TranslationBlock::entryBlock: " + name() + " has no basic blocks");
     return m_blocks.front();
 }
 
@@ -289,11 +332,8 @@ const IRBasicBlock& IRFunction::entryBlock() const {
 //   1. IRBasicBlock::pushInst (below) — to refuse adding instructions
 //      after a terminator, catching lifter bugs early and loudly
 //      instead of silently producing malformed IR.
-//   2. FunctionLifter::liftBlock — to decide whether a fallthrough
-//      JMP needs to be synthesised after all of a block's x86
-//      instructions have been lifted (e.g. if the block just falls
-//      into the next one without an explicit jump in the original
-//      x86 code).
+//   2. BlockLifter — to stop lifting after a local branch and to append
+//      an i64 next-PC RET when an ordinary instruction ends the TB.
 bool IRBasicBlock::isTerminated() const {
     if (m_instructions.empty())
         return false;
@@ -327,7 +367,7 @@ void IRBasicBlock::pushInst(IRInst inst) {
     // Guard: refuse to add ANY instruction after a terminator has
     // already been pushed. This is what catches the class of bug
     // discussed earlier — e.g. if liftBlock() were ever called with
-    // a malformed CFGBuilder result that put instructions after a
+    // a malformed instruction sequence that put instructions after a
     // JMP/CJMP/RET, this throws immediately at the exact push that
     // caused it, rather than producing silently-dead instructions
     // that a later pass might trip over in a much more confusing way.
@@ -347,13 +387,9 @@ void IRBasicBlock::pushInst(IRInst inst) {
 // addPredecessor — records that another block can jump/fall through
 // INTO this block.
 //
-// Not currently populated by X86Lifter.cpp (the lifter builds blocks
-// and their instructions, but doesn't yet wire up the predecessor/
-// successor lists — that's a gap worth closing: a CFG-construction
-// step after FunctionLifter::lift() should walk every block's
-// terminator and call addPredecessor/addSuccessor on the appropriate
-// pairs). Declared here so that step has something to call into once
-// you add it.
+// BlockLifter::wireEdges populates these links after all body/exit-stub
+// terminators exist. Links name blocks within the owning TranslationBlock;
+// a RET's next guest PC is an external transfer, not a local CFG edge.
 void IRBasicBlock::addPredecessor(std::string blockName) {
     // No de-duplication — if the same predecessor is added twice
     // (which shouldn't happen with correct CFG-construction logic),
@@ -433,6 +469,7 @@ std::string toString(Opcode op) {
         case Opcode::CJMP:     return "cjmp";
         case Opcode::RET:      return "ret";
         case Opcode::CALL:     return "call";
+        case Opcode::PHI:      return "phi";
         case Opcode::NOP:      return "nop";
     }
     return "<bad-opcode>";
@@ -479,7 +516,7 @@ std::string toString(CallingConv cc) {
 }
 
 std::string IRType::toString() const {
-    return X2R_IR::toString(m_kind);
+    return XTOR_IR::toString(m_kind);
 }
 
 std::string IRValue::toString() const {
@@ -497,7 +534,7 @@ std::string IRValue::toString() const {
 //  prints as:   %dst = <mnemonic> <type> <lhs>, <rhs>
 //
 //    %dst = opcode type operand1, operand2, ...
-//  Instructions with no result (STORE, JMP, CJMP, RET-void) omit the
+//  Instructions with no result (STORE, JMP, CJMP, RET) omit the
 //  "%dst = " prefix entirely.
 
 
@@ -523,7 +560,7 @@ std::string IRInst::toString() const {
         case Opcode::AND:  case Opcode::OR:   case Opcode::XOR:
         case Opcode::SHL:  case Opcode::LSHR: case Opcode::ASHR:
         case Opcode::FADD: case Opcode::FSUB: case Opcode::FMUL: case Opcode::FDIV: {
-            ss << dst().toString() << " = " << toString(m_opcode) << " "
+            ss << dst().toString() << " = " << XTOR_IR::toString(m_opcode) << " "
                << m_resultType.toString() << " "
                << m_operands[0].toString() << ", "
                << m_operands[1].toString();
@@ -533,7 +570,7 @@ std::string IRInst::toString() const {
         // Unary ops
         // %t0 = neg i64 %rax
         case Opcode::NEG: case Opcode::NOT: case Opcode::FNEG: {
-            ss << dst().toString() << " = " << toString(m_opcode) << " "
+            ss << dst().toString() << " = " << XTOR_IR::toString(m_opcode) << " "
                << m_resultType.toString() << " "
                << m_operands[0].toString();
             break;
@@ -546,7 +583,7 @@ std::string IRInst::toString() const {
         case Opcode::FPTOSI: case Opcode::FPTOUI:
         case Opcode::SITOFP: case Opcode::UITOFP:
         case Opcode::INTTOPTR: case Opcode::PTRTOINT: case Opcode::BITCAST: {
-            ss << dst().toString() << " = " << toString(m_opcode) << " "
+            ss << dst().toString() << " = " << XTOR_IR::toString(m_opcode) << " "
                << m_operands[0].type().toString() << " "
                << m_operands[0].toString() << " to "
                << m_resultType.toString();
@@ -584,7 +621,7 @@ std::string IRInst::toString() const {
         // Comparisons 
         // %cond = icmp slt i64 %rax, %rbx
         case Opcode::ICMP: {
-            ss << dst().toString() << " = icmp " << toString(icmpCond()) << " "
+            ss << dst().toString() << " = icmp " << XTOR_IR::toString(icmpCond()) << " "
                << m_operands[0].type().toString() << " "
                << m_operands[0].toString() << ", "
                << m_operands[1].toString();
@@ -592,7 +629,7 @@ std::string IRInst::toString() const {
         }
         // %cond = fcmp oeq f64 %a, %b
         case Opcode::FCMP: {
-            ss << dst().toString() << " = fcmp " << toString(fcmpCond()) << " "
+            ss << dst().toString() << " = fcmp " << XTOR_IR::toString(fcmpCond()) << " "
                << m_operands[0].type().toString() << " "
                << m_operands[0].toString() << ", "
                << m_operands[1].toString();
@@ -640,7 +677,7 @@ std::string IRInst::toString() const {
         case Opcode::CALL: {
             if (hasResult())
                 ss << dst().toString() << " = ";
-            ss << "call " << toString(callConv()) << " "
+            ss << "call " << XTOR_IR::toString(callConv()) << " "
                << m_resultType.toString() << " "
                << m_operands[0].toString() << "(";
             for (size_t i = 1; i < m_operands.size(); ++i) {
@@ -655,6 +692,13 @@ std::string IRInst::toString() const {
 
         case Opcode::NOP: {
             ss << "nop";
+            break;
+        }
+
+        // PHI is reserved for a future SSA-construction pass; the lifter
+        // never emits one, so there is no operand layout to print yet.
+        case Opcode::PHI: {
+            ss << "phi " << m_resultType.toString() << "  ; unimplemented";
             break;
         }
     }
@@ -686,30 +730,14 @@ void printIRBlock(const IRBasicBlock& block) {
         printIRInst(inst, /*indent=*/2);
 }
 
-void printIRFunction(const IRFunction& fn) {
-    if (fn.isExternal()) {
-        std::cout << "declare " << toString(fn.callingConv()) << " "
-                  << fn.returnType().toString() << " @" << fn.name() << "(";
-        for (size_t i = 0; i < fn.params().size(); ++i) {
-            if (i > 0) std::cout << ", ";
-            std::cout << fn.params()[i].type().toString();
-        }
-        std::cout << ")\n";
-        return;
-    }
-
-    std::cout << "define " << toString(fn.callingConv()) << " "
-              << fn.returnType().toString() << " @" << fn.name() << "(";
-    for (size_t i = 0; i < fn.params().size(); ++i) {
-        if (i > 0) std::cout << ", ";
-        std::cout << fn.params()[i].type().toString() << " %"
-                  << fn.params()[i].name();
-    }
-    std::cout << ") {\n";
-
-    for (const auto& block : fn.blocks())
+// Print an address-scoped unit without inventing a guest function signature.
+// RET operands inside the body are next guest PCs, not recovered return values.
+void printTranslationBlock(const TranslationBlock& tb) {
+    std::cout << "translation_block @" << tb.name() << " {  ; guest [0x"
+              << std::hex << tb.guestStart << ", 0x" << tb.guestEnd << ")"
+              << std::dec << "\n";
+    for (const auto& block : tb.blocks())
         printIRBlock(block);
-
     std::cout << "}\n";
 }
 
@@ -730,33 +758,10 @@ void printIRProgram(const IRProgram& program) {
         std::cout << "\n";
 
     bool first = true;
-    for (const auto& fn : program.functions()) {
-        if (!first) std::cout << "\n";   // blank line between functions
+    for (const auto& tb : program.translationBlocks()) {
+        if (!first) std::cout << "\n";   // blank line between translation blocks
         first = false;
-        printIRFunction(fn);
-    }
-}
-void printIRProgram(const IRProgram& program) {
-    for (const auto& g : program.globals()) {
-        std::cout << "@" << g.name() << " = "
-                  << (g.isReadOnly() ? "constant " : "global ")
-                  << g.type().toString();
-
-        if (g.isZeroInit()) {
-            std::cout << " zeroinitializer";
-        } else if (!g.initialBytes().empty()) {
-            std::cout << " ; " << g.initialBytes().size() << " bytes from ELF";
-        }
-        std::cout << "  ; addr=0x" << std::hex << g.address() << std::dec << "\n";
-    }
-    if (!program.globals().empty())
-        std::cout << "\n";
-
-    bool first = true;
-    for (const auto& fn : program.functions()) {
-        if (!first) std::cout << "\n";   // blank line between functions
-        first = false;
-        printIRFunction(fn);
+        printTranslationBlock(tb);
     }
 }
 
